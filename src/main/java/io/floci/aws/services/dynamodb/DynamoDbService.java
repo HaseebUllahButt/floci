@@ -39,6 +39,7 @@ import io.floci.aws.services.dynamodb.model.StreamResourcePolicy;
 import io.floci.aws.services.dynamodb.model.TableBackup;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
 import io.floci.aws.services.dynamodb.model.VectorIndex;
+import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.s3.S3ResourceArns;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
@@ -195,6 +196,8 @@ public class DynamoDbService implements AccountPurgeable {
     private S3Service s3Service;
     private DynamoDbTransactionConflicts transactionConflicts = DynamoDbTransactionConflicts.OFF;
     private boolean unknownRegionsAllowed;
+    // Keeps the principals a table or stream policy names by unique id; none outside a running emulator.
+    private IamService iamService;
     private final long ttlChangeIntervalMs;
     private final int vectorIndexAllocationSeconds;
     private final int vectorIndexBackfillSeconds;
@@ -240,6 +243,17 @@ public class DynamoDbService implements AccountPurgeable {
                            KinesisStreamingForwarder kinesisForwarder,
                            S3Service s3Service,
                            ObjectMapper objectMapper,
+                           EmulatorConfig config,
+                           IamService iamService) {
+        this(storageFactory, regionResolver, streamService, kinesisForwarder, s3Service, objectMapper, config);
+        this.iamService = iamService;
+    }
+
+    public DynamoDbService(StorageFactory storageFactory, RegionResolver regionResolver,
+                           DynamoDbStreamService streamService,
+                           KinesisStreamingForwarder kinesisForwarder,
+                           S3Service s3Service,
+                           ObjectMapper objectMapper,
                            EmulatorConfig config) {
         this(storageFactory.create("dynamodb", "dynamodb-tables.json",
                 new TypeReference<Map<String, TableDefinition>>() {}),
@@ -269,6 +283,11 @@ public class DynamoDbService implements AccountPurgeable {
         this.transactionConflicts = DynamoDbTransactionConflicts.of(
                 config.services().dynamodb().transactionConflictsEnabled());
         this.unknownRegionsAllowed = config.partitions().allowUnknownRegions();
+    }
+
+    /** Package-private for tests: the IAM that keeps the principals a policy names by unique id. */
+    void useIamService(IamService iamService) {
+        this.iamService = iamService;
     }
 
     /** Package-private for tests: the transaction conflict emulation this service applies. */
@@ -4647,14 +4666,29 @@ public class DynamoDbService implements AccountPurgeable {
      * naming nothing stored, or a table or stream with no policy.
      */
     public Optional<String> storedResourcePolicy(String arn) {
-        return storedStreamPolicy(arn).or(() -> storedTableOf(arn).map(TableDefinition::getResourcePolicy));
+        return storedStreamPolicy(arn).or(() -> storedTableOf(arn).filter(table -> table.getResourcePolicy() != null)
+                .map(table -> policyAsKept(table.getResourcePolicy(), table.getResourcePolicyPrincipalIds())));
     }
 
     /** The policy of the stream {@code arn} names, a table's earlier streams and a deleted table's included. */
     private Optional<String> storedStreamPolicy(String arn) {
         return Optional.ofNullable(streamService == null ? null : streamService.findStream(arn))
                 .map(StreamDescription::getResourcePolicy)
-                .map(StreamResourcePolicy::getPolicy);
+                .filter(policy -> policy.getPolicy() != null)
+                .map(policy -> policyAsKept(policy.getPolicy(), policy.getPrincipalIds()));
+    }
+
+    /**
+     * {@code policy} as it is shown and decided, by the ids it keeps: a role or user deleted since by its unique id, as
+     * the IAM User Guide says "the principal ID appears in resource-based policies".
+     */
+    private String policyAsKept(String policy, Map<String, String> kept) {
+        return iamService == null || policy == null ? policy : iamService.resourcePolicyAsKept(policy, kept);
+    }
+
+    /** The unique id IAM holds each role or user {@code policy} names under, kept as the policy is saved. */
+    private Map<String, String> keptPolicyPrincipals(String policy) {
+        return iamService == null || policy == null ? null : iamService.keptPolicyPrincipals(policy);
     }
 
     /**
@@ -4749,19 +4783,27 @@ public class DynamoDbService implements AccountPurgeable {
             return stream.getResourcePolicy() == null ? null : stream.getResourcePolicy().getRevisionId();
         }
 
-        void set(String policy, String revisionId) {
+        Map<String, String> principalIds() {
+            if (stream == null) {
+                return table.getResourcePolicyPrincipalIds();
+            }
+            return stream.getResourcePolicy() == null ? null : stream.getResourcePolicy().getPrincipalIds();
+        }
+
+        void set(String policy, String revisionId, Map<String, String> principalIds) {
             if (stream == null) {
                 table.setResourcePolicy(policy);
                 table.setResourcePolicyRevisionId(revisionId);
+                table.setResourcePolicyPrincipalIds(principalIds);
                 return;
             }
-            stream.setResourcePolicy(new StreamResourcePolicy(policy, revisionId));
+            stream.setResourcePolicy(new StreamResourcePolicy(policy, revisionId, principalIds));
             if (table != null) {
                 if (table.getStreamResourcePolicies() == null) {
                     table.setStreamResourcePolicies(new LinkedHashMap<>());
                 }
                 table.getStreamResourcePolicies().put(stream.getStreamLabel(),
-                        new StreamResourcePolicy(policy, revisionId));
+                        new StreamResourcePolicy(policy, revisionId, principalIds));
             }
         }
     }
@@ -4834,7 +4876,7 @@ public class DynamoDbService implements AccountPurgeable {
             requirePolicyChangeable(slot);
             checkExpectedRevision(slot, expectedRevisionId);
             String lastRevision = slot.revisionId();
-            if (kept.equals(keptPolicy(slot.policy(), region))) {
+            if (kept.equals(keptPolicy(policyAsKept(slot.policy(), slot.principalIds()), region))) {
                 return lastRevision;
             }
             long revision = clock.millis();
@@ -4846,7 +4888,8 @@ public class DynamoDbService implements AccountPurgeable {
                 }
             }
             String revisionId = Long.toString(revision);
-            slot.set(DynamoDbResourcePolicies.compact(kept), revisionId);
+            String compact = DynamoDbResourcePolicies.compact(kept);
+            slot.set(compact, revisionId, keptPolicyPrincipals(compact));
             tableStore.put(regionKey(region, slot.table().getTableName()), slot.table());
             LOG.debugv("Put resource policy: {0}", slot.name());
             return revisionId;
@@ -4857,6 +4900,7 @@ public class DynamoDbService implements AccountPurgeable {
     void attachCreationPolicy(TableDefinition table, JsonNode document, String region) {
         ObjectNode kept = DynamoDbResourcePolicies.kept(document, regionResolver.partitionForRegion(region));
         table.setResourcePolicy(DynamoDbResourcePolicies.compact(kept));
+        table.setResourcePolicyPrincipalIds(keptPolicyPrincipals(table.getResourcePolicy()));
         table.setResourcePolicyRevisionId(Long.toString(table.getCreationDateTime().toEpochMilli()));
     }
 
@@ -4868,7 +4912,8 @@ public class DynamoDbService implements AccountPurgeable {
 
     /** The policy attached to the table, empty when it has none. */
     public Optional<String> resourcePolicyOf(String tableName, String region) {
-        return Optional.ofNullable(policySlot(new DynamoDbResourcePolicies.Target(tableName, null), region).policy());
+        PolicySlot slot = policySlot(new DynamoDbResourcePolicies.Target(tableName, null), region);
+        return Optional.ofNullable(policyAsKept(slot.policy(), slot.principalIds()));
     }
 
     ResourcePolicyResult getResourcePolicy(DynamoDbResourcePolicies.Target target, String resourceArn,
@@ -4877,7 +4922,7 @@ public class DynamoDbService implements AccountPurgeable {
         String revisionId;
         synchronized (tableLock(regionKey(region, target.tableName()))) {
             PolicySlot slot = policySlot(target, region);
-            stored = slot.policy();
+            stored = policyAsKept(slot.policy(), slot.principalIds());
             revisionId = slot.revisionId();
         }
         if (stored == null) {
@@ -4905,7 +4950,7 @@ public class DynamoDbService implements AccountPurgeable {
                 return null;
             }
             String revisionId = slot.revisionId();
-            slot.set(null, revisionId);
+            slot.set(null, revisionId, null);
             if (slot.table() != null) {
                 tableStore.put(regionKey(region, slot.table().getTableName()), slot.table());
             }
