@@ -687,8 +687,11 @@ MEASURED: dict[str, tuple[list[dict], str]] = {
 # layout changes), and the generator only reads it (`statement_requests`): nothing about a statement is stated here.
 # ---------------------------------------------------------------------------------------------------------------------
 STATEMENT_SOURCES: dict[str, Path] = {
-    "athena:StartQueryExecution": REPO_ROOT / "tools/aws/sources/athena-glue-ddl-permissions.json",
+    "athena": REPO_ROOT / "tools/aws/sources/athena-glue-ddl-permissions.json",
 }
+# What botocore documents the member of the one request of a statement source's namespace carrying the statements the
+# source gives permissions for as: StartQueryExecution's QueryString, "The SQL query statements to be executed."
+STATEMENTS_MEMBER = "The SQL query statements to be executed."
 # What a row's sentence says when its policy names partition actions a table without partitions does not need.
 UNPARTITIONED_RE = re.compile(r"does not have partitions, do not include partition actions", re.I)
 
@@ -7274,9 +7277,27 @@ def forwarded_for(operation: str, types: list[str], models: dict[str, dict], act
     return found
 
 
-def load_statement_sources() -> dict[str, dict]:
-    """Each operation's vendored statement source (`STATEMENT_SOURCES`)."""
-    return {operation: json.loads(path.read_text(encoding="utf-8")) for operation, path in STATEMENT_SOURCES.items()}
+def load_statement_sources(namespaces: dict[str, list[str]], data: Path) -> dict[str, dict]:
+    """Each vendored statement source (`STATEMENT_SOURCES`), by the operation whose request carries its statements
+    (`statement_operation`)."""
+    return {statement_operation(namespace, namespaces, data): json.loads(path.read_text(encoding="utf-8"))
+            for namespace, path in STATEMENT_SOURCES.items()}
+
+
+def statement_operation(namespace: str, namespaces: dict[str, list[str]], data: Path) -> str:
+    """The operation of `namespace` whose request carries the statements its statement source gives permissions for:
+    the one whose request botocore gives a member documented as `STATEMENTS_MEMBER`."""
+    found = set()
+    for model in load_models(data, set(namespaces.get(namespace, []))).values():
+        for name, spec in model["operations"].items():
+            members = model["shapes"][spec["input"]["shape"]].get("members", {}) if "input" in spec else {}
+            if any(" ".join(re.sub(r"<[^>]+>", " ", member.get("documentation", "")).split()) == STATEMENTS_MEMBER
+                   for member in members.values()):
+                found.add(f"{namespace}:{name}")
+    if len(found) != 1:
+        raise ValueError(f"botocore documents a member of {sorted(found)} of {namespace} as {STATEMENTS_MEMBER!r}, "
+                         f"not of one operation carrying the statements its statement source gives")
+    return found.pop()
 
 
 def source_actions(sources: dict[str, dict]) -> list[str]:
@@ -11767,7 +11788,7 @@ def build(documents: list[dict], provenance: str, data: Path, botocore: str) -> 
     check_forwarded(authorized)
     check_authorized_against(documents, covered)
     forwarded = forwarded_actions(documents)
-    sources = load_statement_sources()
+    sources = load_statement_sources(namespaces, data)
     statement_types = statement_actions(documents, sources)
     routed, path_formats = namespace_routed(covered, formats, namespaces, data)
     # The actions a namespace's vendored permissions may name, with their resource types.
@@ -13422,7 +13443,7 @@ def derive(document: dict, data: Path) -> list[str]:
     if sorted(document["forwardedActions"]) != named:
         problems.append(f"the file records {sorted(document['forwardedActions'])} as forwarded actions, MEASURED "
                         f"names {named}")
-    sources = load_statement_sources()
+    sources = load_statement_sources(document["namespaces"], data)
     if sorted(document["statementActions"]) != source_actions(sources):
         problems.append(f"the file records {sorted(document['statementActions'])} as statement actions, the "
                         f"statement sources name {source_actions(sources)}")
@@ -13556,9 +13577,9 @@ def verify_forwarded(vendored: dict, documents: list[dict]) -> list[str]:
     return untrue
 
 
-def verify_statements(vendored: dict, documents: list[dict]) -> list[str]:
+def verify_statements(vendored: dict, documents: list[dict], data: Path) -> list[str]:
     """What the file records of statement actions and AWS no longer gives, and a vendored page AWS has changed."""
-    sources = load_statement_sources()
+    sources = load_statement_sources(vendored["namespaces"], data)
     try:
         actual = statement_actions(documents, sources)
     except ValueError as e:
@@ -13572,8 +13593,9 @@ def verify_statements(vendored: dict, documents: list[dict]) -> list[str]:
         except (OSError, ValueError) as e:
             raise OSError(f"could not read {source['_source']['page']} ({e})") from e
         if changed:
-            untrue.append(f"{source['_source']['page']} no longer gives what {STATEMENT_SOURCES[operation].name} "
-                          f"holds for {operation}: run {source['_source']['fetcher']}")
+            held = STATEMENT_SOURCES[namespace_of(operation)].name
+            untrue.append(f"{source['_source']['page']} no longer gives what {held} holds for {operation}: run "
+                          f"{source['_source']['fetcher']}")
     return untrue
 
 
@@ -13765,7 +13787,7 @@ def main(argv: list[str] | None = None) -> int:
                                                            response=document.get("responseActions", {})):
             untrue.append("unreadActions differ from AWS Service Reference and the generated tables")
         try:
-            untrue += verify_statements(document, documents)
+            untrue += verify_statements(document, documents, botocore_data)
             untrue += verify_path_sources()
             untrue += verify_sources({**PERMISSION_SOURCES, **ID_EXAMPLE_SOURCES, **ARN_FORMAT_SOURCES,
                                       **TAG_INHERITANCE_SOURCES, **CATALOG_SOURCES},

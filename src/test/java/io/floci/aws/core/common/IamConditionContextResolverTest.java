@@ -117,6 +117,26 @@ class IamConditionContextResolverTest {
     private IamConditionContextResolver resolver;
     private ResolvedServiceCatalog serviceCatalog;
 
+    @Test
+    void theOperationBotocoreDoesNotModelIsTheOneItsVendoredSourceNames() {
+        assertEquals(Optional.of("ec2-instance-connect:OpenTunnel"),
+                IamConditionContextResolver.parameterOperation("ec2-instance-connect"));
+        assertTrue(IamConditionContextResolver.parameterOperation("sqs").isEmpty());
+    }
+
+    /**
+     * MWAA's authorization check is the operation the MWAA user guide's CloudTrail records show, and the user's IAM
+     * Identity Center groups go in the member whose key the guide says holds them.
+     */
+    @Test
+    void anAuthorizationCheckIsTheOperationItsGuideNamesAndCarriesTheUsersGroupsInTheMemberItGivesThem() {
+        assertEquals("airflow:CheckAuthorization", IamConditionContextResolver.authorizedOperation("airflow"));
+        assertEquals("TeamNames", IamConditionContextResolver.identityCenterGroupsMember("airflow:CheckAuthorization"));
+        assertThrows(IllegalStateException.class, () -> IamConditionContextResolver.authorizedOperation("sqs"));
+        assertThrows(IllegalStateException.class,
+                () -> IamConditionContextResolver.identityCenterGroupsMember("sqs:SendMessage"));
+    }
+
     /**
      * A flat form's list, which the request condition key table spells with {@code *} for each value's number, is
      * read as a Query handler reads it: under the generic {@code member}, a name the table gives, or a bare number,

@@ -6560,10 +6560,15 @@ def test_the_statements_are_built_checked_offline_and_verified_against_aws_and_t
                                                [allow(["glue:GetDatabase"], ["catalog", "database/example_db"])]))
     path = tmp_path / "source.json"
     path.write_text(json.dumps(source), encoding="utf-8")
-    isolated.setattr(r, "STATEMENT_SOURCES", {"svc:GetThing": path})
+    isolated.setattr(r, "STATEMENT_SOURCES", {"svc": path})
     glue = reference("glue", {"GetDatabase": ["catalog", "database", "rootcatalog"]}, GLUE_FORMATS)
     glue["Operations"] = []
     documents = [*forwarding_documents(tmp_path), glue]
+    # The statements are those of the request botocore documents a member of as carrying them.
+    written = tmp_path / "svc" / "2020-01-01" / "service-2.json"
+    svc = json.loads(written.read_text(encoding="utf-8"))
+    svc["shapes"]["GetThingIn"]["members"]["ThingName"]["documentation"] = f"<p>{r.STATEMENTS_MEMBER}</p>"
+    written.write_text(json.dumps(svc), encoding="utf-8")
     document = r.build(documents, "test", tmp_path, "botocore test")
     assert document["statementActions"] == {"glue:GetDatabase": ["catalog", "database", "rootcatalog"]}
     assert document["statements"] == {"svc:GetThing": {"CREATE DATABASE": [{"action": "glue:GetDatabase", "resources": [
@@ -6582,13 +6587,29 @@ def test_the_statements_are_built_checked_offline_and_verified_against_aws_and_t
     page = {"https://example.com/page": "the page"}
     monkeypatch.setattr(r.fetch_athena_glue_ddl_permissions, "fetch_url", lambda url: page[url])
     monkeypatch.setattr(r.fetch_athena_glue_ddl_permissions, "stale", lambda vendored, text: text != "the page")
-    assert r.verify_statements(document, documents) == []
+    assert r.verify_statements(document, documents, tmp_path) == []
     narrower = reference("glue", {"GetDatabase": ["database"]}, GLUE_FORMATS)
-    assert r.verify_statements(document, [*documents[:-1], narrower]) == [
+    assert r.verify_statements(document, [*documents[:-1], narrower], tmp_path) == [
         "AWS gives glue:GetDatabase the resource types ['database'], not ['catalog', 'database', 'rootcatalog']"]
     page["https://example.com/page"] = "a changed page"
-    assert r.verify_statements(document, documents) == [
+    assert r.verify_statements(document, documents, tmp_path) == [
         "https://example.com/page no longer gives what source.json holds for svc:GetThing: run fetch.py"]
+
+
+def test_a_statement_source_belongs_to_the_one_request_botocore_documents_as_carrying_the_statements(tmp_path):
+    carrying = {"shape": "String", "documentation": f"<p>{r.STATEMENTS_MEMBER}</p>"}
+    svc = model({"RunThing": {"Query": "String"}, "GetThing": {"ThingName": "String"}})
+    svc["shapes"]["RunThingIn"]["members"]["Query"] = carrying
+    write_models(tmp_path / "one", {"svc": svc})
+    assert r.statement_operation("svc", {"svc": ["svc"]}, tmp_path / "one") == "svc:RunThing"
+    # None documented so, or two, is no one request to read the statements of.
+    write_models(tmp_path / "none", {"svc": model({"GetThing": {"ThingName": "String"}})})
+    with pytest.raises(ValueError, match="not of one operation carrying the statements"):
+        r.statement_operation("svc", {"svc": ["svc"]}, tmp_path / "none")
+    svc["shapes"]["GetThingIn"]["members"]["ThingName"] = carrying
+    write_models(tmp_path / "two", {"svc": svc})
+    with pytest.raises(ValueError, match=r"\['svc:GetThing', 'svc:RunThing'\]"):
+        r.statement_operation("svc", {"svc": ["svc"]}, tmp_path / "two")
 
 
 @pytest.mark.parametrize("operation", ["DeleteWidget", "CreateWidgetVersion"])

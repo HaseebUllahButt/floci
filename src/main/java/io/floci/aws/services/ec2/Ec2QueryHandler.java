@@ -220,7 +220,7 @@ public class Ec2QueryHandler {
             return switch (action) {
                 // Instances
                 case "RunInstances" -> handleRunInstances(params, region);
-                case "CreateFleet" -> handleCreateFleet(params, region);
+                case "CreateFleet" -> handleCreateFleet(NAMESPACE + ":" + action, params, region);
                 case "DescribeInstances" -> handleDescribeInstances(params, region);
                 case "DescribeIamInstanceProfileAssociations" ->
                         handleDescribeIamInstanceProfileAssociations(params, region);
@@ -1275,7 +1275,7 @@ public class Ec2QueryHandler {
      * so a fleet launches from no template, and takes nothing from one, its authorization has
      * not read.</p>
      */
-    private Response handleCreateFleet(MultivaluedMap<String, String> p, String region) {
+    private Response handleCreateFleet(String operation, MultivaluedMap<String, String> p, String region) {
         String fleetType = firstNonBlank(p.getFirst("Type"), "instant");
         if (!"instant".equals(fleetType)) {
             throw new AwsException("InvalidParameterValue",
@@ -1294,7 +1294,7 @@ public class Ec2QueryHandler {
                     "The request must contain the parameter TargetCapacitySpecification.TotalTargetCapacity.", 400);
         }
 
-        List<FleetLaunch> launches = parseFleetLaunches(p, region);
+        List<FleetLaunch> launches = parseFleetLaunches(operation, p, region);
         if (launches.isEmpty()) {
             throw new AwsException("MissingParameter",
                     "The request must contain the parameter LaunchTemplateConfigs.", 400);
@@ -1448,10 +1448,10 @@ public class Ec2QueryHandler {
         }
     }
 
-    private List<FleetLaunch> parseFleetLaunches(MultivaluedMap<String, String> p, String region) {
+    private List<FleetLaunch> parseFleetLaunches(String operation, MultivaluedMap<String, String> p, String region) {
         List<FleetLaunch> launches = new ArrayList<>();
         List<Tag> fleetInstanceTags = parseTagsForResource(p, "instance");
-        for (Ec2LaunchTemplateInputs.FleetConfig config : Ec2LaunchTemplateInputs.fleetConfigs(p)) {
+        for (Ec2LaunchTemplateInputs.FleetConfig config : Ec2LaunchTemplateInputs.fleetConfigs(operation, p)) {
             LaunchTemplateData template = service.resolveLaunchTemplateData(
                     region, config.launchTemplateId(), config.launchTemplateName(), config.version());
             for (Ec2LaunchTemplateInputs.FleetOverride override : config.launches()) {
@@ -4665,6 +4665,8 @@ public class Ec2QueryHandler {
     }
 
     /** Stands in for a {@code *} when turning a lookup pattern into a concrete name. */
+    /** The namespace of the requests this handler serves, an operation of one named {@code <namespace>:<Action>}. */
+    private static final String NAMESPACE = "ec2";
     private static final String SYNTH_WILDCARD_TOKEN = "20260101";
 
     /** Stands in for a {@code ?}, which matches exactly one character. */

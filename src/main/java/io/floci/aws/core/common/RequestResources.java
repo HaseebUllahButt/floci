@@ -1148,6 +1148,23 @@ public final class RequestResources {
     }
 
     /**
+     * The operation of {@code namespace} whose request carries the statements the table's {@code statements} give
+     * requests of, as the table keys them: athena:StartQueryExecution, the one request of Athena botocore documents a
+     * member of as "The SQL query statements to be executed."
+     *
+     * @throws IllegalStateException where the table keys no operation of the namespace, or several
+     */
+    public static String statementOperation(String namespace) {
+        List<String> found = RequestResourceMembers.table().statements().keySet().stream()
+                .filter(operation -> operation.startsWith(namespace + ":")).sorted().toList();
+        if (found.size() != 1) {
+            throw new IllegalStateException("The generated request-resources table gives statements of " + found
+                    + " of " + namespace + ", not of one operation");
+        }
+        return found.getFirst();
+    }
+
+    /**
      * The requests the operation's service makes to another service as the caller to run {@code statement}, as the
      * table's {@code statements} give them, from the page of AWS's documentation vendored for them: each action on
      * each of its resources, in the request's partition, Region and account, a variable taking what {@code names}
@@ -1263,6 +1280,30 @@ public final class RequestResources {
         RequestResourceMembers.ArnFormat format = RequestResourceMembers.table().formats()
                 .getOrDefault(namespace, Map.of()).get(type);
         return format != null && arn != null && format.pattern().matcher(arn).matches();
+    }
+
+    /**
+     * The one action the request-resources table checks requests of {@code namespace} as on a resource {@code arn}
+     * names, by the types its format makes it of: {@code lambda:GetLayerVersion} on a layer version, which
+     * CreateFunction and UpdateFunctionConfiguration are checked as on each layer their {@code Layers} give, as
+     * Lambda's guide says ("Make sure that you have permission to call the GetLayerVersion API on the layer version").
+     * Empty where the table checks none of the namespace's requests as an action on such a resource, or checks them as
+     * several.
+     */
+    public static Optional<String> actionCheckedOn(String namespace, String arn) {
+        RequestResourceMembers.Table table = RequestResourceMembers.table();
+        Set<String> found = new HashSet<>();
+        table.checkedAs().forEach((operation, actions) -> {
+            if (operation.startsWith(namespace + ":") && readable(table, operation)) {
+                actions.forEach((action, resources) -> {
+                    if (resources.stream().anyMatch(resource -> resource.types().stream()
+                            .anyMatch(type -> isOfType(namespace, type, arn)))) {
+                        found.add(action);
+                    }
+                });
+            }
+        });
+        return found.size() == 1 ? Optional.of(found.iterator().next()) : Optional.empty();
     }
 
     /**

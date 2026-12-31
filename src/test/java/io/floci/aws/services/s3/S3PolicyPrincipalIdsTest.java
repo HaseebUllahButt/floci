@@ -68,7 +68,7 @@ class S3PolicyPrincipalIdsTest {
         IamUser dev = iam.createUser("dev", "/");
         String policy = POLICY.formatted(DEV);
 
-        s3Service.putBucketPolicy(BUCKET, policy);
+        s3Service.putBucketPolicy("s3:PutBucketPolicy", BUCKET, policy);
         assertEquals(policy, s3Service.getBucketPolicy(BUCKET));
         iam.deleteUser("dev");
         JsonNode deleted = JacksonConfig.jsonMapper().readTree(s3Service.getBucketPolicy(BUCKET));
@@ -92,7 +92,7 @@ class S3PolicyPrincipalIdsTest {
         s3Service.createBucket(BUCKET, "us-east-1");
         iam.createUser("dev", "/");
         String policy = POLICY.formatted(DEV);
-        s3Service.putBucketPolicy(BUCKET, policy);
+        s3Service.putBucketPolicy("s3:PutBucketPolicy", BUCKET, policy);
 
         iam.updateUser("dev", "developer", "/team/");
         iam.createUser("dev", "/");
@@ -112,7 +112,7 @@ class S3PolicyPrincipalIdsTest {
                 false, iam);
         first.createBucket(BUCKET, "us-east-1");
         IamUser dev = iam.createUser("dev", "/");
-        first.putBucketPolicy(BUCKET, POLICY.formatted(DEV));
+        first.putBucketPolicy("s3:PutBucketPolicy", BUCKET, POLICY.formatted(DEV));
         iam.deleteUser("dev");
         iam.createUser("dev", "/");
 

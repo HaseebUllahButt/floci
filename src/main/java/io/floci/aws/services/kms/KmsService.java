@@ -638,7 +638,7 @@ public class KmsService implements ResourceProvider {
         KmsKey key = resolveKey(keyId, region);
         // An AWS managed key's policy allows kms:CreateGrant only through the service that owns
         // it (a kms:ViaService condition), never to the account directly.
-        requireCustomerManaged(key, "kms:CreateGrant");
+        requireCustomerManaged(key);
         requireNotPendingDeletion(key);
         if (dryRun) {
             throw dryRunOperation();
@@ -955,7 +955,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:ScheduleKeyDeletion");
+            requireCustomerManaged(key);
             requireNotPendingDeletion(key);
             if (hasReplicas(key)) {
                 key.setKeyState(PENDING_REPLICA_DELETION);
@@ -982,7 +982,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:CancelKeyDeletion");
+            requireCustomerManaged(key);
             if (!isPendingDeletion(key)) {
                 throw new AwsException("KMSInvalidStateException", key.getArn() + " is not pending deletion.", 400);
             }
@@ -1061,7 +1061,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:PutKeyPolicy");
+            requireCustomerManaged(key);
             KmsPolicyPrincipals.requireExisting(policy, principalExists);
             key.setPolicy(policy);
             keyStore.put(region + "::" + key.getKeyId(), key);
@@ -1094,7 +1094,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:UpdateKeyDescription");
+            requireCustomerManaged(key);
             requireNotPendingDeletion(key);
             key.setDescription(description);
             keyStore.put(region + "::" + key.getKeyId(), key);
@@ -1204,7 +1204,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:EnableKeyRotation");
+            requireCustomerManaged(key);
             validateRotationOrigin(key);
             validateKeyIsUsableForCryptoOperations(key);
             validateRotationKeySpec(key);
@@ -1222,7 +1222,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:DisableKeyRotation");
+            requireCustomerManaged(key);
             validateRotationOrigin(key);
             validateKeyIsUsableForCryptoOperations(key);
             key.setKeyRotationEnabled(false);
@@ -1237,7 +1237,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:EnableKey");
+            requireCustomerManaged(key);
             requireNotPendingDeletion(key);
             requireImportedKeyMaterial(key);
             key.setEnabled(true);
@@ -1251,7 +1251,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:DisableKey");
+            requireCustomerManaged(key);
             requireNotPendingDeletion(key);
             requireImportedKeyMaterial(key);
             key.setEnabled(false);
@@ -1268,7 +1268,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:RotateKeyOnDemand");
+            requireCustomerManaged(key);
             validateKeyIsUsableForCryptoOperations(key);
             if (MULTI_REGION_REPLICA.equals(key.getMultiRegionKeyType())) {
                 throw new AwsException("UnsupportedOperationException",
@@ -1857,20 +1857,38 @@ public class KmsService implements ResourceProvider {
      * not a principal the key's policy grants these actions to, so access denied is the honest
      * answer for all of them, even though AWS distinguishes some as unsupported operations.
      */
-    private static void requireCustomerManaged(KmsKey key, String operation) {
+    private static void requireCustomerManaged(KmsKey key) {
         if (AWS_KEY_MANAGER.equals(key.getKeyManager())) {
-            throw new AwsException("AccessDeniedException",
-                    "User is not authorized to perform " + operation + " on resource "
-                            + key.getArn() + " because it is an AWS managed key.", 400);
+            throw new ManagedKeyRefusal("resource " + key.getArn() + " because it is an AWS managed key.");
         }
     }
 
-    private static void requireUnreservedAlias(String aliasName, String operation) {
+    private static void requireUnreservedAlias(String aliasName) {
         if (AwsManagedKeys.isReservedAlias(aliasName)) {
-            throw new AwsException("AccessDeniedException",
-                    "User is not authorized to perform " + operation + " on alias " + aliasName
-                            + " because the " + AwsManagedKeys.RESERVED_ALIAS_PREFIX
-                            + " namespace is reserved for AWS managed keys.", 400);
+            throw new ManagedKeyRefusal("alias " + aliasName + " because the " + AwsManagedKeys.RESERVED_ALIAS_PREFIX
+                    + " namespace is reserved for AWS managed keys.");
+        }
+    }
+
+    /**
+     * An operation refused because the key it manages is AWS managed, or because its alias is in the namespace reserved
+     * for AWS managed keys ({@link #requireCustomerManaged}). The answer names the action the request was checked as,
+     * which the caller serving it gives ({@link #of}): KMS's handler the action of the operation it dispatched, a
+     * stack's the one the schema of its resource type lists for the handler.
+     */
+    public static final class ManagedKeyRefusal extends RuntimeException {
+
+        private final String refused;
+
+        ManagedKeyRefusal(String refused) {
+            super(refused);
+            this.refused = refused;
+        }
+
+        /** The answer to a request checked as {@code action} that was refused this way. */
+        public AwsException of(String action) {
+            return new AwsException("AccessDeniedException",
+                    "User is not authorized to perform " + action + " on " + refused, 400);
         }
     }
 
@@ -1901,7 +1919,7 @@ public class KmsService implements ResourceProvider {
         // AccessDeniedException rather than a CreateAlias-specific code, because the refusal is an
         // authorization outcome (the key's policy grants the account nothing) and CreateAlias
         // publishes no error for this case.
-        requireCustomerManaged(key, "kms:CreateAlias");
+        requireCustomerManaged(key);
         requireNotPendingDeletion(key);
 
         String aliasArn = regionResolver.buildArn("kms", region, aliasName);
@@ -1920,7 +1938,7 @@ public class KmsService implements ResourceProvider {
     }
 
     public void updateAlias(String aliasName, String targetKeyId, String region) {
-        requireUnreservedAlias(aliasName, "kms:UpdateAlias");
+        requireUnreservedAlias(aliasName);
         String storageKey = region + "::" + aliasName;
         KmsKey newKey;
         synchronized (aliasWriteLock) {
@@ -1931,7 +1949,7 @@ public class KmsService implements ResourceProvider {
 
             // Same reason as CreateAlias: repointing a customer alias at an AWS managed key would
             // succeed here and fail against AWS.
-            requireCustomerManaged(newKey, "kms:UpdateAlias");
+            requireCustomerManaged(newKey);
             requireNotPendingDeletion(newKey);
             if (currentKey.getKeyUsage() != newKey.getKeyUsage()
                     || !sameKeyFamily(currentKey.getKeySpec(), newKey.getKeySpec())) {
@@ -1977,7 +1995,7 @@ public class KmsService implements ResourceProvider {
     }
 
     public void deleteAlias(String aliasName, String region) {
-        requireUnreservedAlias(aliasName, "kms:DeleteAlias");
+        requireUnreservedAlias(aliasName);
         synchronized (aliasWriteLock) {
             checkedAlias(aliasName, region);
             aliasStore.delete(region + "::" + aliasName);
@@ -2878,7 +2896,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:TagResource");
+            requireCustomerManaged(key);
             requireNotPendingDeletion(key);
             ReservedTags.rejectReservedTagsOnUpdate(tags);
             key.getTags().putAll(tags);
@@ -2890,7 +2908,7 @@ public class KmsService implements ResourceProvider {
         String storedKeyId = resolveStoredKeyId(keyId, region);
         synchronized (backingKeyMaterialLocks.lockFor(storedKeyId)) {
             KmsKey key = resolveKey(keyId, storedKeyId, region);
-            requireCustomerManaged(key, "kms:UntagResource");
+            requireCustomerManaged(key);
             requireNotPendingDeletion(key);
             tagKeys.forEach(key.getTags()::remove);
             keyStore.put(region + "::" + key.getKeyId(), key);

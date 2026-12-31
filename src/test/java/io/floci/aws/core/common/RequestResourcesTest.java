@@ -36,6 +36,7 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -67,6 +68,15 @@ class RequestResourcesTest {
                     : Optional.empty();
         }
     };
+
+    @Test
+    void theActionARequestIsCheckedAsOnALayerItGivesIsTheOneTheTableGivesTheLayerVersionType() {
+        assertEquals(Optional.of("lambda:GetLayerVersion"),
+                RequestResources.actionCheckedOn("lambda", "arn:aws:lambda:us-east-1:111111111111:layer:shared:3"));
+        assertTrue(RequestResources.actionCheckedOn("lambda", "arn:aws:s3:::bucket").isEmpty());
+        assertTrue(RequestResources.actionCheckedOn("sqs", "arn:aws:lambda:us-east-1:111111111111:layer:shared:3")
+                .isEmpty());
+    }
 
     /**
      * A batch whose request names its tables by the keys of {@code RequestItems}, each entry a table's request, is
@@ -2748,6 +2758,9 @@ class RequestResourcesTest {
     @Test
     void aStatementMakesTheRequestsTheVendoredPermissionsGiveItOnWhatItNames() {
         String operation = "athena:StartQueryExecution";
+        // The table keys the statements by the request botocore documents as carrying them.
+        assertEquals(operation, RequestResources.statementOperation("athena"));
+        assertThrows(IllegalStateException.class, () -> RequestResources.statementOperation("glue"));
         String glue = "arn:aws-cn:glue:cn-north-1:111122223333:";
         Map<String, String> names = Map.of("database", "sales", "table", "orders");
         List<RequestResources.StatementRequest> drop = RequestResources.statementRequests(operation, "DROP TABLE",

@@ -16,6 +16,7 @@ import io.floci.aws.services.cloudfront.model.Distribution;
 import io.floci.aws.services.cloudfront.model.DistributionConfig;
 import io.floci.aws.services.cloudfront.model.Origin;
 import io.floci.aws.services.cloudfront.model.OriginAccessControl;
+import io.floci.aws.services.iam.IamActionRegistry;
 import io.floci.aws.services.iam.IamAuthorizedActions;
 import io.floci.aws.services.lambdaweb.LambdaWebIamAuth;
 import io.floci.aws.services.lambdaweb.LambdaWebService;
@@ -36,6 +37,7 @@ import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.HEAD;
+import jakarta.ws.rs.HttpMethod;
 import jakarta.ws.rs.OPTIONS;
 import jakarta.ws.rs.PATCH;
 import jakarta.ws.rs.POST;
@@ -45,6 +47,7 @@ import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.core.UriInfo;
@@ -670,9 +673,10 @@ public class CloudFrontServingController {
             return OriginResponse.error(502, "Could not determine S3 bucket for origin.");
         }
         OriginResponse response;
+        String originMethod = includeBody ? HttpMethod.GET : HttpMethod.HEAD;
         try {
             authorizeS3OriginRead(
-                    distribution, origin, bucket, key, viewerAuthorization);
+                    originRead(originMethod, bucket, key), distribution, origin, bucket, key, viewerAuthorization);
             if (includeBody) {
                 // The body is streamed to the viewer, so an object of any size is served without
                 // being read into the heap; the metadata and the stream come from one snapshot.
@@ -685,7 +689,7 @@ public class CloudFrontServingController {
         }
         try {
             return withS3CorsHeaders(
-                    bucket, origin, includeBody ? "GET" : "HEAD", response);
+                    bucket, origin, originMethod, response);
         } catch (RuntimeException e) {
             response.closeStream();
             throw e;
@@ -755,7 +759,18 @@ public class CloudFrontServingController {
         }
     }
 
+    /**
+     * The operation CloudFront's request to an S3 origin for {@code key} with {@code method} is: the one the generated
+     * route table gives the method on the object's path, as S3 resolves the request CloudFront sends it.
+     */
+    private static String originRead(String method, String bucket, String key) {
+        return IamActionRegistry.routedOperation("s3", method, "/" + bucket + "/" + key, new MultivaluedHashMap<>())
+                .orElseThrow(() -> new IllegalStateException("The generated route table gives an origin read by "
+                        + method + " no S3 operation"));
+    }
+
     private void authorizeS3OriginRead(
+            String operation,
             Distribution distribution,
             Origin origin,
             String bucket,
@@ -770,17 +785,17 @@ public class CloudFrontServingController {
                     || ("no-override".equalsIgnoreCase(signingBehavior) && !viewerSigned);
             if (cloudFrontSigns) {
                 s3Service.authorizeCloudFrontOacGetObject(
-                        bucket, key, distribution.getArn());
+                        operation, bucket, key, distribution.getArn());
                 return;
             }
             if ("no-override".equalsIgnoreCase(signingBehavior) && viewerSigned) {
                 // A viewer signing with temporary credentials sends the session token beside its signature.
-                s3Service.authorizeCloudFrontViewerGetObject(bucket, key, viewerAuthorization,
+                s3Service.authorizeCloudFrontViewerGetObject(operation, bucket, key, viewerAuthorization,
                         currentVertxRequest.getCurrent().request().getHeader("X-Amz-Security-Token"));
-                authorizeViewerIdentity(bucket, key, viewerAuthorization);
+                authorizeViewerIdentity(operation, bucket, key, viewerAuthorization);
                 return;
             }
-            s3Service.authorizeAnonymousGetObject(bucket, key);
+            s3Service.authorizeAnonymousRead(operation, bucket, key);
             return;
         }
 
@@ -788,10 +803,10 @@ public class CloudFrontServingController {
         if (oaiId != null) {
             CloudFrontOriginAccessIdentity oai = service.getCloudFrontOriginAccessIdentity(oaiId);
             s3Service.authorizeCloudFrontOaiGetObject(
-                    bucket, key, oaiId, oai.getS3CanonicalUserId());
+                    operation, bucket, key, oaiId, oai.getS3CanonicalUserId());
             return;
         }
-        s3Service.authorizeAnonymousGetObject(bucket, key);
+        s3Service.authorizeAnonymousRead(operation, bucket, key);
     }
 
     /**
@@ -803,15 +818,15 @@ public class CloudFrontServingController {
      * over the viewer's connection, so the viewer's address and transport are not its own. S3's bucket policy is
      * checked by {@link S3Service#authorizeCloudFrontViewerGetObject}.
      */
-    private void authorizeViewerIdentity(String bucket, String key, String viewerAuthorization) {
+    private void authorizeViewerIdentity(String operation, String bucket, String key, String viewerAuthorization) {
         if (!iamEnforcementFilter.enforces()) {
             return;
         }
         String partition = s3Service.bucketPartition(bucket);
         try {
             iamEnforcementFilter.authorizeForwardedEntryResource(viewerAuthorization,
-                    IamAuthorizedActions.actionFor("s3", "GetObject"), S3ResourceArns.object(partition, bucket, key));
-            Optional<String> listing = IamAuthorizedActions.missingObject("s3", "GetObject");
+                    IamAuthorizedActions.actionFor("s3", operation), S3ResourceArns.object(partition, bucket, key));
+            Optional<String> listing = IamAuthorizedActions.missingObject("s3", operation);
             if (listing.isPresent() && s3Service.currentObjectMissing(bucket, key)) {
                 iamEnforcementFilter.authorizeForwardedEntryResource(viewerAuthorization, listing.get(),
                         S3ResourceArns.bucket(partition, bucket));
